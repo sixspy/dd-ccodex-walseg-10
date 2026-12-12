@@ -16,7 +16,11 @@ def test_slotbook_discover(client):
     res = client.get("/api/slotbook/faults")
     items = res.json()["items"]
     assert len(items) == 15
-    assert all(item["wired"] is False for item in items)
-    slugs = {item["slug"] for item in items}
+    slugs = {item["slug"]: item for item in items}
     assert "torn_magic" in slugs
     assert "mix_read_quarantine" in slugs
+    # walseg-10 切口已接线为甲路径分片键错位拒落，其余 14 个切口仍为空桩。
+    wired = {item["slug"]: item["wired"] for item in items}
+    assert wired["shard_mismatch"] is True
+    assert sum(1 for flag in wired.values() if flag) == 1
+    assert slugs["shard_mismatch"]["page_type"] == 0xAA

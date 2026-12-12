@@ -55,6 +55,7 @@ def scan_to_api(rows: list[PageScanRow]) -> list[dict]:
                     "epoch": header.epoch,
                     "lsn": header.lsn,
                     "flags": header.flags,
+                    "shard_key": header.shard_key,
                     "crc_ok": row.page.crc_ok,
                     "records": summarize_records(row.page.records),
                 }

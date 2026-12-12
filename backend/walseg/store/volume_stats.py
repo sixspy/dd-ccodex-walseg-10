@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from walseg.store.repos import QuarantineRepo, SegmentRepo, VolumeRepo
+from walseg.store.repos import QuarantineRepo, SegmentRepo, ShardGateRepo, VolumeRepo
 from walseg.store.sqlite_store import SqliteStore
+from walseg.wal.constants import SHARD_ROUTE_A, WALSEG10_CASE_NO
 
 
 def volume_dashboard(store: SqliteStore, vol_key: str) -> dict[str, Any] | None:
@@ -21,6 +22,23 @@ def volume_dashboard(store: SqliteStore, vol_key: str) -> dict[str, Any] | None:
     used = int(vol["used_pages"])
     quota = int(vol["quota_pages"])
     headroom = max(0, quota - used)
+
+    gate_repo = ShardGateRepo(store)
+    gate_total = gate_repo.count(volume_id=volume_id)
+    gate_last = gate_repo.last_for_volume(volume_id)
+    # 卷目录状态面的分片守卫标记：只要该卷收到过错位页且按甲路径拒落，
+    # 目录卡就必须显式挂 blocked 标记，绝不允许绿色「匹配齐套」。
+    shard_guard = {
+        "case_no": WALSEG10_CASE_NO,
+        "route": SHARD_ROUTE_A,
+        "mismatch_reject_total": gate_total,
+        "marker": "MISMATCH_BLOCKED" if gate_last is not None else "CLEAR",
+        "green_match": gate_last is None,
+        "last_event_at": gate_last["created_at"] if gate_last else None,
+        "last_header_shard": gate_last["header_shard_byte"] if gate_last else None,
+        "last_directory_shard": gate_last["directory_shard_id"] if gate_last else None,
+    }
+
     return {
         "vol_key": vol_key,
         "shard_id": int(vol["shard_id"]),
@@ -33,6 +51,7 @@ def volume_dashboard(store: SqliteStore, vol_key: str) -> dict[str, Any] | None:
         "quarantine_rows": len(quarantine),
         "status": vol["status"],
         "note": vol["note"],
+        "shard_guard": shard_guard,
     }
 
 

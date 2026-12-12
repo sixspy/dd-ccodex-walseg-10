@@ -14,8 +14,10 @@ from walseg.wal.constants import (
     MAGIC,
     PAGE_SIZE,
     RECORD_TYPE_NAMES,
+    SHARD_KEY_OFFSET,
 )
 from walseg.wal.crc import verify_page_crc
+from walseg.wal.shard_key import shard_byte_label
 from walseg.wal.tlv import TlvError, iter_records
 from walseg.wal.type_catalog import hint_for_page, hint_for_record, validate_payload_shape
 
@@ -54,20 +56,28 @@ def inspect_flags(flags: int) -> list[InspectFinding]:
     return out
 
 
-def inspect_header_fields(page: bytes) -> tuple[int, int, int, int, list[InspectFinding]]:
+def inspect_header_fields(page: bytes) -> tuple[int, int, int, int, int, list[InspectFinding]]:
     findings: list[InspectFinding] = []
     page_type = page[4]
     flags = page[5]
     epoch = struct.unpack_from("<I", page, 6)[0]
     lsn = struct.unpack_from("<Q", page, 10)[0]
+    shard_key = page[SHARD_KEY_OFFSET]
     findings.extend(inspect_flags(flags))
+    findings.append(
+        InspectFinding(
+            "info",
+            "SHARD_KEY_DOMAIN",
+            f"页头分片键字节域@偏移{SHARD_KEY_OFFSET}：{shard_byte_label(shard_key)}",
+        )
+    )
     if epoch == 0:
         findings.append(InspectFinding("warn", "EPOCH_ZERO", "epoch 为零可能尚未切段"))
     if lsn == 0 and page_type != 0x02:
         findings.append(InspectFinding("info", "LSN_ZERO", "数据页 LSN 为零，检查播种顺序"))
     hint = hint_for_page(page_type)
     findings.append(InspectFinding("info", "PAGE_HINT", hint))
-    return page_type, flags, epoch, lsn, findings
+    return page_type, flags, epoch, lsn, shard_key, findings
 
 
 def inspect_crc(page: bytes) -> list[InspectFinding]:
@@ -83,7 +93,9 @@ def inspect_tlv_region(page: bytes) -> list[InspectFinding]:
     except TlvError as exc:
         findings.append(InspectFinding("error", exc.code, exc.message))
         return findings
-    hole_scan = _scan_payload_holes(page, HEADER_SIZE, FOOTER_CRC_OFFSET)
+    # 零填充尾是编码端预留区而非载荷空洞：空洞扫描只覆盖到最后一条记录结尾。
+    tlv_end = max((r.offset + 3 + len(r.payload) for r in records), default=HEADER_SIZE)
+    hole_scan = _scan_payload_holes(page, HEADER_SIZE, tlv_end)
     for hole_start, hole_len in hole_scan:
         if hole_len > 0:
             findings.append(
@@ -141,17 +153,23 @@ def full_inspect(page: bytes) -> dict:
     findings.extend(inspect_magic(page))
     if any(f.code == "TORN_MAGIC" for f in findings):
         return _pack_report(findings)
-    _ptype, _flags, epoch, lsn, hdr_findings = inspect_header_fields(page)
+    _ptype, _flags, epoch, lsn, shard_key, hdr_findings = inspect_header_fields(page)
     findings.extend(hdr_findings)
     findings.extend(inspect_crc(page))
     findings.extend(inspect_tlv_region(page))
-    return _pack_report(findings, epoch=epoch, lsn=lsn)
+    return _pack_report(findings, epoch=epoch, lsn=lsn, shard_key=shard_key)
 
 
-def _pack_report(findings: list[InspectFinding], epoch: int | None = None, lsn: int | None = None) -> dict:
+def _pack_report(
+    findings: list[InspectFinding],
+    epoch: int | None = None,
+    lsn: int | None = None,
+    shard_key: int | None = None,
+) -> dict:
     return {
         "epoch": epoch,
         "lsn": lsn,
+        "shard_key": shard_key,
         "findings": [
             {"level": f.level, "code": f.code, "message": f.message} for f in findings
         ],
@@ -206,6 +224,12 @@ _DIAG_PHRASES: dict[str, list[str]] = {
         "段卷 used_pages 不得超过 quota",
         "超限须硬拒或转入超限廊",
         "看板绿灯须与配额同账",
+    ],
+    "SHARD_MISMATCH": [
+        "页头分片键字节域与本卷目录 shard_id 错位即跨分片错投",
+        "甲路径：整页无状态拒丢，正式段卷零增且不留草稿",
+        "错位拒译只增统计与审计台账，原始错页不落本卷任何分册",
+        "三面面板（归属/目录/段卷）必须同源一致，缺一面仍假绿不得结单",
     ],
 }
 

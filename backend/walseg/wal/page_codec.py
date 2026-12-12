@@ -11,6 +11,8 @@ from walseg.wal.constants import (
     MAGIC,
     PAGE_SIZE,
     RECORD_TYPE_NAMES,
+    SHARD_KEY_OFFSET,
+    SHARD_KEY_NONE,
 )
 from walseg.wal.crc import crc32_bytes, verify_page_crc
 from walseg.wal.tlv import TlvError, TlvRecord, iter_records, pack_record
@@ -23,6 +25,7 @@ class PageHeader:
     flags: int
     epoch: int
     lsn: int
+    shard_key: int = SHARD_KEY_NONE
 
 
 @dataclass(slots=True)
@@ -50,7 +53,15 @@ def parse_header(page: bytes) -> PageHeader:
     flags = page[5]
     epoch = struct.unpack_from("<I", page, 6)[0]
     lsn = struct.unpack_from("<Q", page, 10)[0]
-    return PageHeader(magic=magic, page_type=page_type, flags=flags, epoch=epoch, lsn=lsn)
+    shard_key = page[SHARD_KEY_OFFSET] if len(page) > SHARD_KEY_OFFSET else SHARD_KEY_NONE
+    return PageHeader(
+        magic=magic,
+        page_type=page_type,
+        flags=flags,
+        epoch=epoch,
+        lsn=lsn,
+        shard_key=shard_key,
+    )
 
 
 def encode_page(
@@ -59,6 +70,7 @@ def encode_page(
     lsn: int,
     records: list[tuple[int, bytes]],
     flags: int = 0,
+    shard_key: int = SHARD_KEY_NONE,
 ) -> bytes:
     buf = bytearray(PAGE_SIZE)
     buf[0:4] = MAGIC
@@ -66,6 +78,7 @@ def encode_page(
     buf[5] = flags & 0xFF
     struct.pack_into("<I", buf, 6, epoch & 0xFFFFFFFF)
     struct.pack_into("<Q", buf, 10, lsn & 0xFFFFFFFFFFFFFFFF)
+    buf[SHARD_KEY_OFFSET] = int(shard_key) & 0xFF
     off = HEADER_SIZE
     for rtype, payload in records:
         chunk = pack_record(rtype, payload)

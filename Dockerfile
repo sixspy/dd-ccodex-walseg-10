@@ -1,11 +1,9 @@
 FROM python:3.12-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN mkdir -p /app/static/assets/vendor && \
-    curl -fsSL -o /app/static/assets/vendor/vue.global.prod.js \
-    https://unpkg.com/vue@3/dist/vue.global.prod.js
+# Vue 3 全量构建（含模板编译器）已随仓库提交在 static/assets/vendor/，
+# 构建期不再依赖外网拉取 unpkg；COPY . . 会把它一并装入镜像。
 COPY . .
 ENV WALSEG_DB=/data/walseg.sqlite
 ENV WALSEG_FIXTURES=/app/fixtures

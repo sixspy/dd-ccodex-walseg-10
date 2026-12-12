@@ -21,10 +21,18 @@ class LogicalPage:
     lsn: int
     records: list[LogicalRecord]
     flags: int = 0
+    shard_key: int = 0
 
     def to_bytes(self) -> bytes:
         tuples = [(rec.rtype, rec.payload) for rec in self.records]
-        return encode_page(self.page_type, self.epoch, self.lsn, tuples, flags=self.flags)
+        return encode_page(
+            self.page_type,
+            self.epoch,
+            self.lsn,
+            tuples,
+            flags=self.flags,
+            shard_key=self.shard_key,
+        )
 
 
 @dataclass(slots=True)
@@ -94,6 +102,7 @@ def remap_epochs(segment: LogicalSegment, epoch: int) -> LogicalSegment:
             lsn=p.lsn,
             records=list(p.records),
             flags=p.flags,
+            shard_key=p.shard_key,
         )
         for p in segment.pages
     ]

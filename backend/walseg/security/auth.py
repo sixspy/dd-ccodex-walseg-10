@@ -38,6 +38,10 @@ class AuthService:
         }
         return token, profile
 
+    def logout(self, token: str | None) -> None:
+        if token:
+            self.sessions.delete(token)
+
     def resolve(self, token: str | None) -> dict | None:
         if not token:
             return None

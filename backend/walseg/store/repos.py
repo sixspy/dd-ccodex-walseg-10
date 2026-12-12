@@ -42,6 +42,9 @@ class SessionRepo:
     def get(self, token: str):
         return self.store.fetchone("SELECT * FROM sessions WHERE token = ?", (token,))
 
+    def delete(self, token: str) -> None:
+        self.store.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
 
 class VolumeRepo:
     def __init__(self, store: SqliteStore) -> None:
@@ -192,3 +195,121 @@ class QuarantineRepo:
             (volume_id,),
         )
         return [dict(row) for row in rows]
+
+
+class ShardGateRepo:
+    """walseg-10 分片错位拒译台账（甲路径唯一错位数据源，不存原始页字节）。"""
+
+    def __init__(self, store: SqliteStore) -> None:
+        self.store = store
+
+    def add_event(self, event: dict[str, Any]) -> int:
+        self.store.execute(
+            """
+            INSERT INTO shard_gate_events(
+                event_key, case_no, sample_id, route, verdict, job_key, job_id,
+                operator_id, volume_id, vol_key, page_index, header_shard_byte,
+                header_shard_label, resolved_shard_id, directory_shard_id,
+                claimed_vol_key, page_fingerprint, gate_latency_ms, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                event["event_key"],
+                event.get("case_no", ""),
+                event.get("sample_id", ""),
+                event["route"],
+                event["verdict"],
+                event.get("job_key", ""),
+                event.get("job_id"),
+                event.get("operator_id"),
+                event["volume_id"],
+                event["vol_key"],
+                event.get("page_index", 0),
+                event["header_shard_byte"],
+                event.get("header_shard_label", ""),
+                event.get("resolved_shard_id"),
+                event["directory_shard_id"],
+                event.get("claimed_vol_key", ""),
+                event["page_fingerprint"],
+                float(event.get("gate_latency_ms", 0.0)),
+                utc_now(),
+            ),
+        )
+        row = self.store.fetchone(
+            "SELECT id FROM shard_gate_events WHERE event_key = ?", (event["event_key"],)
+        )
+        return int(row["id"]) if row else 0
+
+    def list_events(self, limit: int = 100, case_no: str | None = None) -> list[dict[str, Any]]:
+        if case_no:
+            rows = self.store.fetchall(
+                "SELECT * FROM shard_gate_events WHERE case_no = ? ORDER BY id DESC LIMIT ?",
+                (case_no, limit),
+            )
+        else:
+            rows = self.store.fetchall(
+                "SELECT * FROM shard_gate_events ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(row) for row in rows]
+
+    def count(self, case_no: str | None = None, volume_id: int | None = None) -> int:
+        sql = "SELECT COUNT(*) AS c FROM shard_gate_events WHERE 1=1"
+        params: list[Any] = []
+        if case_no is not None:
+            sql += " AND case_no = ?"
+            params.append(case_no)
+        if volume_id is not None:
+            sql += " AND volume_id = ?"
+            params.append(volume_id)
+        row = self.store.fetchone(sql, tuple(params))
+        return int(row["c"]) if row else 0
+
+    def last_event(self, case_no: str | None = None) -> dict[str, Any] | None:
+        if case_no:
+            row = self.store.fetchone(
+                "SELECT * FROM shard_gate_events WHERE case_no = ? ORDER BY id DESC LIMIT 1",
+                (case_no,),
+            )
+        else:
+            row = self.store.fetchone(
+                "SELECT * FROM shard_gate_events ORDER BY id DESC LIMIT 1"
+            )
+        return dict(row) if row else None
+
+    def last_for_volume(self, volume_id: int) -> dict[str, Any] | None:
+        row = self.store.fetchone(
+            "SELECT * FROM shard_gate_events WHERE volume_id = ? ORDER BY id DESC LIMIT 1",
+            (volume_id,),
+        )
+        return dict(row) if row else None
+
+    def latency_stats(self, case_no: str | None = None) -> dict[str, float | int]:
+        rows = self.list_events(limit=100000, case_no=case_no)
+        values = sorted(float(r["gate_latency_ms"] or 0.0) for r in rows)
+        if not values:
+            return {"count": 0, "min_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0, "avg_ms": 0.0}
+
+        def pct(p: float) -> float:
+            idx = min(len(values) - 1, int(round((p / 100.0) * (len(values) - 1))))
+            return values[idx]
+
+        return {
+            "count": len(values),
+            "min_ms": round(values[0], 4),
+            "p50_ms": round(pct(50), 4),
+            "p95_ms": round(pct(95), 4),
+            "max_ms": round(values[-1], 4),
+            "avg_ms": round(sum(values) / len(values), 4),
+        }
+
+    def page_reject_rows_for_jobs(self, job_ids: list[int]) -> int:
+        if not job_ids:
+            return 0
+        placeholders = ",".join("?" for _ in job_ids)
+        row = self.store.fetchone(
+            f"SELECT COUNT(*) AS c FROM ingest_page_rows "
+            f"WHERE error_code = 'SHARD_MISMATCH' AND job_id IN ({placeholders})",
+            tuple(job_ids),
+        )
+        return int(row["c"]) if row else 0
